@@ -64,12 +64,14 @@ footer{margin-top:40px;color:var(--mute);font-size:13px}
   <div class="opts">
     <label>لغة النص
       <select id="lang">
-        <option value="ara+eng">عربي وإنجليزي</option>
-        <option value="ara">عربي</option>
+        <option value="ara">عربي (الأدق للمستندات العربية)</option>
+        <option value="ara+eng">عربي وإنجليزي مختلطين</option>
         <option value="eng">إنجليزي</option>
       </select>
     </label>
-    <label><input type="checkbox" id="force"> OCR لكل صفحات الـ PDF حتى لو فيها نص</label>
+    <label><input type="checkbox" id="enh" checked> تحسين الصورة قبل القراءة</label>
+    <label><input type="checkbox" id="auto" checked> تحميل ملف Word تلقائيًا</label>
+    <label><input type="checkbox" id="native"> استخدام النص الموجود داخل الـ PDF بدل القراءة بالـ OCR (أسرع، لكن العربي ممكن يطلع متلخبط)</label>
   </div>
 
   <button class="btn" id="go" disabled>ابدأ الاستخراج</button>
@@ -132,48 +134,99 @@ window.addEventListener('drop', e => e.preventDefault());
 const setStatus = s => $('#status').textContent = s;
 const setBar = p => $('#fill').style.width = Math.min(100, Math.round(p * 100)) + '%';
 
+const TESS_LANGS = 'https://tessdata.projectnaptha.com/4.0.0_best'; // نماذج اللغة الأدق
+
+// تكبير/تصغير الصورة لدقة مناسبة + تدرج رمادي + تحويل أبيض وأسود (Otsu)
+function prep(src, enhance) {
+  const sw = src.width, sh = src.height, longest = Math.max(sw, sh);
+  let k = 1;
+  if (longest < 2400) k = 2400 / longest;
+  else if (longest > 4200) k = 4200 / longest;
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(sw * k); cv.height = Math.round(sh * k);
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, 0, 0, cv.width, cv.height);
+  if (!enhance) return cv;
+  const im = ctx.getImageData(0, 0, cv.width, cv.height), d = im.data;
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 4) { const g = ((d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000) | 0; d[i] = g; hist[g]++; }
+  const total = d.length / 4; let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sB = 0, wB = 0, max = 0, thr = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]; if (!wB) continue;
+    const wF = total - wB; if (!wF) break;
+    sB += t * hist[t];
+    const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > max) { max = v; thr = t; }
+  }
+  for (let i = 0; i < d.length; i += 4) { const v = d[i] > thr ? 255 : 0; d[i] = d[i + 1] = d[i + 2] = v; }
+  ctx.putImageData(im, 0, 0);
+  return cv;
+}
+
 async function run() {
   running = true; results = []; $('#err').textContent = ''; $('#out').hidden = true;
   go.disabled = true; bed.classList.add('busy'); $('#bar').style.display = 'block'; setBar(0);
-  const lang = $('#lang').value, force = $('#force').checked;
-  let worker = null;
-  const getWorker = async () => worker ||= await Tesseract.createWorker(lang, 1, {
-    logger: m => { if (m.status && m.status !== 'recognizing text') setStatus('تحميل محرك القراءة وبيانات اللغة…'); }
-  });
+  const lang = $('#lang').value, useNative = $('#native').checked, enhance = $('#enh').checked;
+  let worker = null, cur = '';
+  const getWorker = async () => {
+    if (!worker) {
+      setStatus('تحميل محرك القراءة وبيانات اللغة (أول مرة بياخد وقت)…');
+      worker = await Tesseract.createWorker(lang, 1, {
+        langPath: TESS_LANGS,
+        logger: m => { if (m.status === 'recognizing text') setStatus(`${cur}: قراءة ${Math.round(m.progress * 100)}%`); }
+      });
+      await worker.setParameters({ preserve_interword_spaces: '1', user_defined_dpi: '300' });
+    }
+    return worker;
+  };
+  const read = async src => {
+    const w = await getWorker();
+    const { data } = await w.recognize(prep(src, enhance));
+    return { text: data.text.trim(), conf: data.confidence };
+  };
   try {
     for (let i = 0; i < files.length; i++) {
       const f = files[i], base = i / files.length, span = 1 / files.length;
       if (isPdf(f)) {
         const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
         for (let p = 1; p <= pdf.numPages; p++) {
-          setStatus(`${f.name}: صفحة ${p} من ${pdf.numPages}`);
+          cur = `${f.name}: صفحة ${p} من ${pdf.numPages}`; setStatus(cur);
           const page = await pdf.getPage(p);
-          let text = '';
-          if (!force) {
+          let r = null;
+          if (useNative) {
             const tc = await page.getTextContent();
-            text = tc.items.map(t => t.str + (t.hasEOL ? '\n' : ' ')).join('').trim();
+            const t = tc.items.map(x => x.str + (x.hasEOL ? '\n' : ' ')).join('').trim();
+            if (t.length >= 30) r = { text: t, conf: null };
           }
-          if (text.length < 30) {
-            const vp = page.getViewport({ scale: 2.5 });
+          if (!r) {
+            const vp = page.getViewport({ scale: 4 }); // حوالي 300 DPI
             const cv = document.createElement('canvas');
             cv.width = vp.width; cv.height = vp.height;
             await page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise;
-            const w = await getWorker();
-            text = (await w.recognize(cv)).data.text.trim();
+            r = await read(cv);
           }
-          results.push({ title: pdf.numPages > 1 || files.length > 1 ? `${f.name} — صفحة ${p}` : f.name, text });
+          results.push({ title: pdf.numPages > 1 || files.length > 1 ? `${f.name} — صفحة ${p}` : f.name, ...r });
           setBar(base + span * p / pdf.numPages);
         }
       } else {
-        setStatus(`${f.name}: جاري قراءة الصورة…`);
-        const w = await getWorker();
-        const text = (await w.recognize(f)).data.text.trim();
-        results.push({ title: f.name, text });
+        cur = `${f.name}`; setStatus(cur);
+        const bmp = await createImageBitmap(f);
+        const r = await read(bmp);
+        results.push({ title: f.name, ...r });
         setBar(base + span);
       }
     }
-    setBar(1); setStatus('تم الاستخراج. راجع النص وعدّل أي خطأ قبل التحميل.');
+    setBar(1);
     renderResults();
+    const low = results.filter(r => r.conf != null && r.conf < 70);
+    let msg = 'تم الاستخراج.';
+    if (low.length) msg += ` تنبيه: ثقة القراءة منخفضة في ${low.length} صفحة، راجع النص (الصورة غالبًا مش واضحة كفاية).`;
+    if ($('#auto').checked) { await downloadDocx(); msg += ' اتحمّل ملف Word تلقائيًا، ولو ما نزلش اضغط "تحميل ملف Word".'; }
+    setStatus(msg);
   } catch (e) {
     console.error(e);
     $('#err').textContent = 'حصل خطأ أثناء الاستخراج: ' + (e.message || e) + '. جرّب ملف أصغر أو أعد المحاولة.';
@@ -190,7 +243,7 @@ function renderResults() {
   results.forEach((r, i) => {
     const d = document.createElement('div'); d.className = 'card';
     d.innerHTML = '<h2></h2><textarea dir="auto"></textarea>';
-    d.querySelector('h2').textContent = r.title;
+    d.querySelector('h2').textContent = r.title + (r.conf != null ? ` — ثقة القراءة ${Math.round(r.conf)}%` : '');
     const ta = d.querySelector('textarea');
     ta.value = r.text;
     ta.oninput = () => results[i].text = ta.value;
@@ -213,7 +266,7 @@ function save(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 
-$('#dlDocx').onclick = async () => {
+async function buildDocx() {
   const { Document, Packer, Paragraph, TextRun, HeadingLevel, PageBreak } = docx;
   const multi = results.length > 1, kids = [];
   results.forEach((r, i) => {
@@ -227,9 +280,10 @@ $('#dlDocx').onclick = async () => {
       kids.push(new Paragraph({ bidirectional: ar, spacing: { after: 160 }, children: [new TextRun({ text: b, font: 'Arial', size: 26, rightToLeft: ar })] }));
     });
   });
-  const doc = new Document({ sections: [{ children: kids }] });
-  save(await Packer.toBlob(doc), outName('.docx'));
-};
+  return Packer.toBlob(new Document({ sections: [{ children: kids }] }));
+}
+async function downloadDocx() { save(await buildDocx(), outName('.docx')); }
+$('#dlDocx').onclick = downloadDocx;
 $('#dlTxt').onclick = () => save(new Blob([results.map(r => r.text).join('\n\n')], { type: 'text/plain;charset=utf-8' }), outName('.txt'));
 $('#copy').onclick = async e => {
   try { await navigator.clipboard.writeText(results.map(r => r.text).join('\n\n')); e.target.textContent = 'تم النسخ'; }
